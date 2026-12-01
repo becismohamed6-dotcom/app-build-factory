@@ -1,4 +1,4 @@
-name: BuildFactory Pipeline
+name: Build Windows Installer
 
 on:
   push:
@@ -10,132 +10,116 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build Application
-    runs-on: ubuntu-latest
+  build-windows-installer:
+    runs-on: windows-latest
 
     steps:
-      - name: Checkout Factory Repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
-
-      - name: Read Build Configuration
-        id: config
-        run: |
-          if [ ! -f incoming/build-config.json ]; then
-            echo "Missing incoming/build-config.json"
-            exit 1
-          fi
-          APP_NAME=$(jq -r '.appName // "FactoryApp"' incoming/build-config.json)
-          PACKAGE_ID=$(jq -r '.packageId // "com.factory.app"' incoming/build-config.json)
-          VERSION=$(jq -r '.version // "1.0.0"' incoming/build-config.json)
-          TARGET=$(jq -r '.target // "apk"' incoming/build-config.json)
-          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]._-' | tr ' ' '_')
-          [ -z "$SAFE_NAME" ] && SAFE_NAME="FactoryApp"
-          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
-          echo "safe_name=$SAFE_NAME" >> "$GITHUB_OUTPUT"
-          echo "package_id=$PACKAGE_ID" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
-
-      - name: Unpack Source Archive
-        run: |
-          rm -rf workspace output
-          mkdir -p workspace output
-          unzip -q incoming/source.zip -d workspace_raw
-          # Flatten single nested root directory if present
-          ITEM_COUNT=$(ls -A workspace_raw | wc -l)
-          FIRST_ITEM=$(ls -A workspace_raw | head -n 1)
-          if [ "$ITEM_COUNT" -eq 1 ] && [ -d "workspace_raw/$FIRST_ITEM" ]; then
-            shopt -s dotglob
-            mv "workspace_raw/$FIRST_ITEM"/* workspace/
-          else
-            shopt -s dotglob
-            mv workspace_raw/* workspace/
-          fi
-          rm -rf workspace_raw
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '18'
 
-      - name: Install Dependencies & Build Web Assets
-        working-directory: workspace
+      - name: Prepare Electron Installer Project
+        shell: pwsh
         run: |
-          if [ -f package.json ]; then
-            npm install --legacy-peer-deps
-            if jq -e '.scripts.build' package.json > /dev/null 2>&1; then
-              npm run build
-            fi
-          fi
-          # Normalize web output directory to web_dist
-          mkdir -p web_dist
-          if [ -d dist ]; then
-            cp -r dist/. web_dist/
-          elif [ -d build ]; then
-            cp -r build/. web_dist/
-          elif [ -d out ]; then
-            cp -r out/. web_dist/
-          elif [ -d www ]; then
-            cp -r www/. web_dist/
-          elif [ -d public ] && [ -f public/index.html ]; then
-            cp -r public/. web_dist/
-          else
-            cp -r ./* web_dist/ 2>/dev/null || true
-            rm -rf web_dist/node_modules web_dist/web_dist
-          fi
+          $workDir = "$env:RUNNER_TEMP\electron-app"
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
-      - name: Setup Java 17 (Android APK)
-        if: steps.config.outputs.target == 'apk'
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+          # قراءة اسم التطبيق ومعرف الحزمة تلقائياً من incoming/build-config.json إن وجد
+          $appName = "ChequeFill"
+          $appId = "com.chequefill.desktop"
+          $version = "1.0.0"
 
-      - name: Configure Capacitor & Build Android APK
-        if: steps.config.outputs.target == 'apk'
-        working-directory: workspace
+          if (Test-Path "incoming/build-config.json") {
+            try {
+              $cfg = Get-Content -Path "incoming/build-config.json" -Raw | ConvertFrom-Json
+              if ($cfg.appName) { $appName = [string]$cfg.appName }
+              if ($cfg.packageId) { $appId = [string]$cfg.packageId }
+              if ($cfg.versionName) { $version = [string]$cfg.versionName }
+            } catch {
+              Write-Warning "Could not parse build-config.json, using default metadata."
+            }
+          }
+
+          $safeSlug = ($appName.ToLower() -replace '[^a-z0-9-]', '-').Trim('-')
+          if ([string]::IsNullOrWhiteSpace($safeSlug)) { $safeSlug = "desktop-app" }
+
+          # نسخ ملفات الويب الجاهزة
+          if (Test-Path "web_dist") {
+            Copy-Item -Path "web_dist\*" -Destination $workDir -Recurse -Force
+          } elseif (Test-Path "index.html") {
+            Copy-Item -Path ".\*" -Destination $workDir -Recurse -Force -Exclude ".github","incoming"
+          }
+
+          # إنشاء main.js لتشغيل التطبيق داخل نافذة Electron
+          @'
+          const { app, BrowserWindow } = require('electron');
+          const path = require('path');
+
+          function createWindow() {
+            const win = new BrowserWindow({
+              width: 1150,
+              height: 780,
+              webPreferences: {
+                contextIsolation: true
+              }
+            });
+
+            win.loadFile(path.join(__dirname, 'index.html'));
+          }
+
+          app.whenReady().then(() => {
+            createWindow();
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createWindow();
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') app.quit();
+          });
+          '@ | Set-Content -Path "$workDir\main.js" -Encoding UTF8
+
+          # إنشاء package.json مع إعداد NSIS وإصدار Electron المتوافق مع Windows 7
+          $pkgJson = @{
+            name = $safeSlug
+            version = $version
+            description = "$appName Windows Installer"
+            main = "main.js"
+            scripts = @{
+              build = "electron-builder --win nsis"
+            }
+            build = @{
+              appId = $appId
+              productName = $appName
+              win = @{
+                target = @("nsis")
+              }
+              nsis = @{
+                oneClick = $false
+                allowToChangeInstallationDirectory = $true
+              }
+            }
+            devDependencies = @{
+              electron = "22.3.27"
+              "electron-builder" = "23.6.0"
+            }
+          } | ConvertTo-Json -Depth 6
+
+          Set-Content -Path "$workDir\package.json" -Value $pkgJson -Encoding UTF8
+
+      - name: Install Dependencies & Build Installer
+        shell: pwsh
         run: |
-          if [ ! -f package.json ]; then
-            npm init -y
-          fi
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
-          node -e "
-            const fs = require('fs');
-            const cfg = {
-              appId: '${{ steps.config.outputs.package_id }}',
-              appName: '${{ steps.config.outputs.app_name }}',
-              webDir: 'web_dist',
-              bundledWebRuntime: false
-            };
-            fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2));
-          "
-          rm -rf android
-          npx cap add android
-          npx cap sync android
-          # Update versionName in build.gradle
-          sed -i "s/versionName \".*\"/versionName \"${{ steps.config.outputs.version }}\"/" android/app/build.gradle || true
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk "../../output/${{ steps.config.outputs.safe_name }}-v${{ steps.config.outputs.version }}.apk"
+          Set-Location "$env:RUNNER_TEMP\electron-app"
+          npm install
+          npm run build
 
-      - name: Package Web Bundle (ZIP)
-        if: steps.config.outputs.target == 'web'
-        working-directory: workspace/web_dist
-        run: |
-          zip -r "../../output/${{ steps.config.outputs.safe_name }}-web-v${{ steps.config.outputs.version }}.zip" .
-
-      - name: Package Windows EXE (Phase 2 Electron Ready)
-        if: steps.config.outputs.target == 'exe'
-        working-directory: workspace
-        run: |
-          echo "Windows EXE packaging pipeline hook ready for electron-builder"
-          zip -r "../output/${{ steps.config.outputs.safe_name }}-win-bundle-v${{ steps.config.outputs.version }}.zip" web_dist package.json 2>/dev/null || zip -r "../output/${{ steps.config.outputs.safe_name }}-win-bundle-v${{ steps.config.outputs.version }}.zip" web_dist
-
-      - name: Upload Compiled Artifact
+      - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.config.outputs.safe_name }}-${{ steps.config.outputs.target }}-v${{ steps.config.outputs.version }}
-          path: output/*
-          retention-days: 30
+          name: windows-installer-exe
+          path: ${{ runner.temp }}/electron-app/dist/*Setup*.exe
