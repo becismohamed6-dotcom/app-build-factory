@@ -1,0 +1,141 @@
+name: BuildFactory Pipeline
+
+on:
+  push:
+    paths:
+      - 'incoming/build-config.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Factory Repository
+        uses: actions/checkout@v4
+
+      - name: Read Build Configuration
+        id: config
+        run: |
+          if [ ! -f incoming/build-config.json ]; then
+            echo "Missing incoming/build-config.json"
+            exit 1
+          fi
+          APP_NAME=$(jq -r '.appName // "FactoryApp"' incoming/build-config.json)
+          PACKAGE_ID=$(jq -r '.packageId // "com.factory.app"' incoming/build-config.json)
+          VERSION=$(jq -r '.version // "1.0.0"' incoming/build-config.json)
+          TARGET=$(jq -r '.target // "apk"' incoming/build-config.json)
+          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]._-' | tr ' ' '_')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="FactoryApp"
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "safe_name=$SAFE_NAME" >> "$GITHUB_OUTPUT"
+          echo "package_id=$PACKAGE_ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack Source Archive
+        run: |
+          rm -rf workspace output
+          mkdir -p workspace output
+          unzip -q incoming/source.zip -d workspace_raw
+          # Flatten single nested root directory if present
+          ITEM_COUNT=$(ls -A workspace_raw | wc -l)
+          FIRST_ITEM=$(ls -A workspace_raw | head -n 1)
+          if [ "$ITEM_COUNT" -eq 1 ] && [ -d "workspace_raw/$FIRST_ITEM" ]; then
+            shopt -s dotglob
+            mv "workspace_raw/$FIRST_ITEM"/* workspace/
+          else
+            shopt -s dotglob
+            mv workspace_raw/* workspace/
+          fi
+          rm -rf workspace_raw
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Dependencies & Build Web Assets
+        working-directory: workspace
+        run: |
+          if [ -f package.json ]; then
+            npm install --legacy-peer-deps
+            if jq -e '.scripts.build' package.json > /dev/null 2>&1; then
+              npm run build
+            fi
+          fi
+          # Normalize web output directory to web_dist
+          mkdir -p web_dist
+          if [ -d dist ]; then
+            cp -r dist/. web_dist/
+          elif [ -d build ]; then
+            cp -r build/. web_dist/
+          elif [ -d out ]; then
+            cp -r out/. web_dist/
+          elif [ -d www ]; then
+            cp -r www/. web_dist/
+          elif [ -d public ] && [ -f public/index.html ]; then
+            cp -r public/. web_dist/
+          else
+            cp -r ./* web_dist/ 2>/dev/null || true
+            rm -rf web_dist/node_modules web_dist/web_dist
+          fi
+
+      - name: Setup Java 17 (Android APK)
+        if: steps.config.outputs.target == 'apk'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Capacitor & Build Android APK
+        if: steps.config.outputs.target == 'apk'
+        working-directory: workspace
+        run: |
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          node -e "
+            const fs = require('fs');
+            const cfg = {
+              appId: '${{ steps.config.outputs.package_id }}',
+              appName: '${{ steps.config.outputs.app_name }}',
+              webDir: 'web_dist',
+              bundledWebRuntime: false
+            };
+            fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2));
+          "
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          # Update versionName in build.gradle
+          sed -i "s/versionName \".*\"/versionName \"${{ steps.config.outputs.version }}\"/" android/app/build.gradle || true
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "../../output/${{ steps.config.outputs.safe_name }}-v${{ steps.config.outputs.version }}.apk"
+
+      - name: Package Web Bundle (ZIP)
+        if: steps.config.outputs.target == 'web'
+        working-directory: workspace/web_dist
+        run: |
+          zip -r "../../output/${{ steps.config.outputs.safe_name }}-web-v${{ steps.config.outputs.version }}.zip" .
+
+      - name: Package Windows EXE (Phase 2 Electron Ready)
+        if: steps.config.outputs.target == 'exe'
+        working-directory: workspace
+        run: |
+          echo "Windows EXE packaging pipeline hook ready for electron-builder"
+          zip -r "../output/${{ steps.config.outputs.safe_name }}-win-bundle-v${{ steps.config.outputs.version }}.zip" web_dist package.json 2>/dev/null || zip -r "../output/${{ steps.config.outputs.safe_name }}-win-bundle-v${{ steps.config.outputs.version }}.zip" web_dist
+
+      - name: Upload Compiled Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.safe_name }}-${{ steps.config.outputs.target }}-v${{ steps.config.outputs.version }}
+          path: output/*
+          retention-days: 30
