@@ -28,10 +28,11 @@ jobs:
           $workDir = "$env:RUNNER_TEMP\electron-app"
           New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
-          # قراءة اسم التطبيق ومعرف الحزمة تلقائياً من incoming/build-config.json إن وجد
+          # 1. قراءة الإعدادات من incoming/build-config.json
           $appName = "ChequeFill"
           $appId = "com.chequefill.desktop"
           $version = "1.0.0"
+          $target = "win7"
 
           if (Test-Path "incoming/build-config.json") {
             try {
@@ -39,6 +40,7 @@ jobs:
               if ($cfg.appName) { $appName = [string]$cfg.appName }
               if ($cfg.packageId) { $appId = [string]$cfg.packageId }
               if ($cfg.versionName) { $version = [string]$cfg.versionName }
+              if ($cfg.target) { $target = [string]$cfg.target }
             } catch {
               Write-Warning "Could not parse build-config.json, using default metadata."
             }
@@ -47,14 +49,38 @@ jobs:
           $safeSlug = ($appName.ToLower() -replace '[^a-z0-9-]', '-').Trim('-')
           if ([string]::IsNullOrWhiteSpace($safeSlug)) { $safeSlug = "desktop-app" }
 
-          # نسخ ملفات الويب الجاهزة
-          if (Test-Path "web_dist") {
-            Copy-Item -Path "web_dist\*" -Destination $workDir -Recurse -Force
-          } elseif (Test-Path "index.html") {
-            Copy-Item -Path ".\*" -Destination $workDir -Recurse -Force -Exclude ".github","incoming"
+          # 2. بناء مشروع الواجهة (Vite / React) تلقائياً إذا كان مشروعاً مصدرياً
+          $sourceDir = Get-Location
+          if ((Test-Path "package.json") -and (-not (Test-Path "web_dist"))) {
+            Write-Host "Building web frontend project..."
+            npm install
+            $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+            if ($pkg.scripts.build) {
+              npm run build
+            }
           }
 
-          # إنشاء main.js لتشغيل التطبيق داخل نافذة Electron
+          # 3. تحديد مجلد مخرجات الويب الجاهز ونسخه
+          if (Test-Path "web_dist") {
+            Copy-Item -Path "web_dist\*" -Destination $workDir -Recurse -Force
+          } elseif (Test-Path "dist") {
+            Copy-Item -Path "dist\*" -Destination $workDir -Recurse -Force
+          } elseif (Test-Path "build") {
+            Copy-Item -Path "build\*" -Destination $workDir -Recurse -Force
+          } elseif (Test-Path "index.html") {
+            Copy-Item -Path ".\*" -Destination $workDir -Recurse -Force -Exclude ".github","incoming","node_modules"
+          }
+
+          # 4. إصلاح أي مسارات مطلقة (/assets/...) داخل index.html تلقائياً لمنع الشاشة البيضاء
+          $indexFile = "$workDir\index.html"
+          if (Test-Path $indexFile) {
+            $html = Get-Content -Path $indexFile -Raw -Encoding UTF8
+            $html = $html -replace 'src="/(?!/)', 'src="./'
+            $html = $html -replace 'href="/(?!/)', 'href="./'
+            Set-Content -Path $indexFile -Value $html -Encoding UTF8
+          }
+
+          # 5. إنشاء main.js لتشغيل التطبيق بأمان داخل Electron
           @'
           const { app, BrowserWindow } = require('electron');
           const path = require('path');
@@ -63,8 +89,11 @@ jobs:
             const win = new BrowserWindow({
               width: 1150,
               height: 780,
+              backgroundColor: '#12151C',
               webPreferences: {
-                contextIsolation: true
+                contextIsolation: true,
+                nodeIntegration: false,
+                webSecurity: false
               }
             });
 
@@ -83,7 +112,18 @@ jobs:
           });
           '@ | Set-Content -Path "$workDir\main.js" -Encoding UTF8
 
-          # إنشاء package.json مع إعداد NSIS وإصدار Electron المتوافق مع Windows 7
+          # 6. اختيار إصدار Electron حسب الهدف (win7 أو win-modern)
+          if ($target -eq "win-modern") {
+            $electronVer = "31.7.7"
+            $builderVer = "24.13.3"
+            Write-Host "Target: Modern Windows (10/11) -> Electron $electronVer"
+          } else {
+            $electronVer = "22.3.27"
+            $builderVer = "23.6.0"
+            Write-Host "Target: Windows 7 (64-bit) -> Electron $electronVer"
+          }
+
+          # 7. إنشاء package.json مع تعطيل asar لضمان تحميل الملفات المحلية بسلاسة
           $pkgJson = @{
             name = $safeSlug
             version = $version
@@ -95,6 +135,7 @@ jobs:
             build = @{
               appId = $appId
               productName = $appName
+              asar = $false
               win = @{
                 target = @("nsis")
               }
@@ -104,8 +145,8 @@ jobs:
               }
             }
             devDependencies = @{
-              electron = "22.3.27"
-              "electron-builder" = "23.6.0"
+              electron = $electronVer
+              "electron-builder" = $builderVer
             }
           } | ConvertTo-Json -Depth 6
 
