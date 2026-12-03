@@ -1,7 +1,7 @@
 {
-  "appName": "ChequeFill0",
+  "appName": "ChequeFill EXE Project",
   "packageId": "com.factory.myapp",
   "version": "1.0.0",
-  "target": "apk",
-  "timestamp": "2026-12-02T19:29:06Z"
+  "target": "win7",
+  "timestamp": "2026-12-03T06:50:13Z"
 }
